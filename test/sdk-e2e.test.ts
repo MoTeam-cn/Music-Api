@@ -1,15 +1,10 @@
-// 端到端：真实 HTTP 服务 + 真实 music-sdk.js。
-// 桩只模拟浏览器「插入 <script> 并执行返回脚本」这一件事，JSONP 链路、envelope、
-// origin 校验、错误码全部走真实服务端。只用 /v1/status 与参数错误路由，不联网。
-
+// 真正的 /sdk.js、分片和 JSONP 都经本地 HTTP；测试不访问音乐上游。
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
-import { loadConfig } from '../src/config.ts';
+import { loadConfig, VERSION } from '../src/config.ts';
 import { createApp } from '../src/server.ts';
 
-const SOURCE = readFileSync(new URL('../src/sdk/music-sdk.js', import.meta.url), 'utf8');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 sdk-e2e';
 
 interface Running {
@@ -22,52 +17,65 @@ async function startServer(): Promise<Running> {
   const server = createApp(config);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
-  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  assert.ok(address && typeof address !== 'string');
   return {
-    base: 'http://127.0.0.1:' + port,
+    base: 'http://127.0.0.1:' + address.port,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
 
 interface Browser {
-  sandbox: Record<string, any>;
   api: any;
-  requests: string[];
+  requests: URL[];
 }
 
-function browser(baseUrl: string): Browser {
-  const requests: string[] = [];
+async function browser(baseUrl: string): Promise<Browser> {
+  const entry = new URL('/sdk.js', baseUrl);
+  const headers = { 'user-agent': UA, 'sec-fetch-mode': 'no-cors' };
+  const initial = await fetch(entry, { headers });
+  assert.equal(initial.status, 200);
+  assert.match(initial.headers.get('content-type') ?? '', /javascript/);
+  assert.equal(initial.headers.get('access-control-allow-origin'), null);
+  const requests: URL[] = [];
   const sandbox: Record<string, any> = {
-    console,
-    setTimeout,
-    clearTimeout,
-    location: { hostname: 'example.com', origin: 'https://example.com' },
+    console, setTimeout, clearTimeout, URL,
+    location: { hostname: 'embed.example', origin: 'https://embed.example' },
   };
   sandbox.window = sandbox;
   sandbox.self = sandbox;
 
   const parent = {
     appendChild(child: any): void {
-      requests.push(child.src);
+      const url = new URL(child.src, entry);
+      assert.equal(url.origin, entry.origin, 'entire suite uses only the local fixture server');
+      assert.equal(child.crossOrigin, undefined, 'classic cross-origin scripts must not opt into CORS');
+      requests.push(url);
+      child.parentNode = parent;
       setTimeout(() => {
-        fetch(child.src, { headers: { 'user-agent': UA } })
-          .then((res) => res.text())
-          .then((text) => {
-            vm.runInContext(text, sandbox, { filename: 'jsonp.js' });
-            if (typeof child.onload === 'function') child.onload();
+        fetch(url, { headers })
+          .then(async (res) => {
+            if (!res.ok && !url.searchParams.has('callback')) throw new Error('chunk request failed: ' + res.status);
+            assert.equal(res.headers.get('access-control-allow-origin'), null);
+            const body = await res.text();
+            const old = sandbox.document.currentScript;
+            try {
+              sandbox.document.currentScript = child;
+              vm.runInContext(body, sandbox, { filename: url.pathname });
+            } finally {
+              sandbox.document.currentScript = old;
+            }
+            child.onload?.();
           })
-          .catch((err: unknown) => {
-            if (typeof child.onerror === 'function') child.onerror(err);
-          });
+          .catch(() => child.onerror?.());
       }, 0);
     },
-    removeChild(): void {
-      // 浏览器移除 <script> 不会影响已执行的回调
+    removeChild(child: any): void {
+      child.parentNode = null;
     },
   };
 
   sandbox.document = {
-    currentScript: { src: baseUrl + '/sdk.js', getAttribute: () => null, dataset: {} },
+    currentScript: { src: entry.href, getAttribute: () => null, dataset: {} },
     head: parent,
     body: null,
     documentElement: parent,
@@ -76,49 +84,69 @@ function browser(baseUrl: string): Browser {
   };
 
   vm.createContext(sandbox);
-  vm.runInContext(SOURCE, sandbox, { filename: 'music-sdk.js' });
-  return { sandbox, api: sandbox.MusicApi, requests };
+  vm.runInContext(await initial.text(), sandbox, { filename: entry.pathname });
+  return { api: sandbox.MusicApi, requests };
 }
 
-test('sdk drives the real server through jsonp end-to-end', async () => {
+test('served SDK bootstraps without another request; status loads transport only', async () => {
   const app = await startServer();
   try {
-    const { api, requests } = browser(app.base);
+    const { api, requests } = await browser(app.base);
     assert.equal(api.options.baseUrl, app.base);
-    assert.equal(api.options.origin, 'example.com');
+    assert.equal(api.options.origin, 'embed.example');
+    assert.equal(api.version, VERSION);
+    assert.equal(requests.length, 0);
 
     const res = await api.status();
     assert.equal(res.code, 0);
-    assert.equal(res.data.version, '0.2.0');
+    assert.equal(res.data.version, VERSION);
     assert.equal(res.data.notice.length > 0, true);
-    assert.equal(requests.length, 1);
-    assert.ok(requests[0].startsWith(app.base + '/v1/status?'));
-    assert.ok(requests[0].includes('callback='));
-    assert.ok(requests[0].includes('origin=example.com'));
+    assert.deepEqual(requests.map((u) => u.pathname), ['/sdk/transport.js', '/v1/status']);
+    assert.match(requests[0].searchParams.get('v') ?? '', /^[a-f0-9]{8,}$/);
+    assert.ok(requests[1].searchParams.has('callback'));
+    assert.equal(requests[1].searchParams.get('origin'), 'embed.example');
 
-    // 客户端缓存：第二次不再发请求
     const cached = await api.status();
     assert.equal(cached.code, 0);
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 2);
 
-    // 真实业务错误经 JSONP 透传
-    await assert.rejects(api.song({ source: 'bad', id: '1' }), (err: any) => {
-      assert.equal(err.code, 1002);
-      assert.equal(err.source, undefined);
-      return true;
-    });
+    await assert.rejects(api.song({ source: 'bad', id: '1' }), (err: any) => err.code === 1002 && err.source === undefined);
     const soft = await api.song({ source: 'bad', id: '1' }, { throwOnError: false });
     assert.equal(soft.code, 1002);
+    assert.deepEqual(requests.slice(2).map((u) => u.pathname), ['/sdk/catalog.js', '/v1/song', '/v1/song']);
+    assert.equal(requests[2].search, requests[0].search);
   } finally {
     await app.close();
   }
 });
 
-test('sdk surfaces server-side param errors without network upstream', async () => {
+test('search and playback independently load their files via JSONP, without hitting a provider', async () => {
   const app = await startServer();
   try {
-    const { api } = browser(app.base);
+    const { api, requests } = await browser(app.base);
+    const invalid = { throwOnError: false };
+    const search = await api.search({ q: 'offline', source: 'bad' }, invalid);
+    assert.equal(search.code, 1002);
+    const url = await api.songUrl({ source: 'bad', id: '1' }, invalid);
+    assert.equal(url.code, 1002);
+    assert.equal(requests.some(({ pathname }) => pathname === '/sdk/catalog.js'), false);
+    assert.deepEqual(requests.map((u) => u.pathname).sort(), [
+      '/sdk/playback.js', '/sdk/search.js', '/sdk/transport.js', '/v1/search', '/v1/song/url',
+    ]);
+    const versions = requests.filter(({ pathname }) => pathname.startsWith('/sdk/')).map((u) => u.search);
+    assert.equal(new Set(versions).size, 1);
+    assert.ok(versions[0].length > 3);
+  } finally {
+    await app.close();
+  }
+});
+
+test('the raw entry still surfaces server-side param errors without network upstream', async () => {
+  const app = await startServer();
+  try {
+    const { api, requests } = await browser(app.base);
     await assert.rejects(api.request('/v1/playlist', { source: 'netease', id: '1', page: 0 }), (err: any) => err.code === 1001);
+    assert.deepEqual(requests.map((u) => u.pathname), ['/sdk/transport.js', '/v1/playlist']);
   } finally {
     await app.close();
   }

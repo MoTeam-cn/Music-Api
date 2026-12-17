@@ -145,7 +145,7 @@ export interface Envelope<T> {
   cost: number;
 }
 
-/** SDK 侧错误码（服务端业务码 1001~5000 原样透传） */
+/** SDK 本地错误码；接口返回的业务码原样传给调用方。 */
 export declare const CODE: {
   ok: 0;
   timeout: 9001;
@@ -161,6 +161,8 @@ export interface MusicApiError extends Error {
   code: number;
   path?: string;
   param?: string;
+  /** 首次加载某个功能模块失败时出现。 */
+  module?: 'transport' | 'search' | 'catalog' | 'playback';
   source?: Source;
   params?: Record<string, unknown>;
   envelope?: Envelope<unknown>;
@@ -179,7 +181,7 @@ export interface ResponseInfo {
 }
 
 export interface ClientOptions {
-  /** 接口根地址；省略时从 <script src> 自动推导 */
+  /** 只改数据接口地址，须为信任的服务。功能脚本始终跟随原 <script src>。 */
   baseUrl?: string;
   /** 调用来源，服务端必填；省略时取 location.hostname（无域名则 web） */
   origin?: string;
@@ -187,11 +189,11 @@ export interface ClientOptions {
   source?: Source;
   /** /v1/song/url 的默认音质，省略则用服务端默认 standard */
   quality?: Quality;
-  /** 单次请求超时（毫秒），默认 15000 */
+  /** 单次 JSONP 请求超时（毫秒），默认 15000。首次加载功能模块的等待独立计时。 */
   timeout?: number;
   /** 超时/网络错误的重试次数，默认 0 */
   retries?: number;
-  /** 是否启用客户端缓存，默认 true */
+  /** 是否读写本地响应缓存，默认 true。直链和未查全的搜索结果不保存。 */
   cache?: boolean;
   /** 客户端缓存条数上限，默认 200 */
   cacheSize?: number;
@@ -199,11 +201,11 @@ export interface ClientOptions {
   cacheTtl?: number | Record<string, number>;
   /** 业务错误是否 reject，默认 true；false 时照常 resolve envelope */
   throwOnError?: boolean;
-  /** 给 URL 加时间戳绕过服务端缓存，默认 false（会产生缓存碎片） */
+  /** 跳过本地缓存与并发合用，并向服务端请求新结果，默认 false。 */
   noCache?: boolean;
   /** 调试日志，默认 false */
   debug?: boolean;
-  /** 取消请求 */
+  /** 取消这一次调用；不会取消共享同一请求的其余调用。 */
   signal?: AbortSignal;
   /** 请求发出前回调 */
   onRequest?: (info: RequestInfo) => void;
@@ -256,6 +258,7 @@ export interface MusicApiClient {
   readonly defaults: ClientOptions;
   configure(options: ClientOptions): MusicApiClient;
   clearCache(): MusicApiClient;
+  /** path 是以 / 开头的 API 路径；把查询参数放在 params。 */
   request<T>(path: string, params?: Record<string, unknown>, options?: ClientOptions): Promise<Envelope<T>>;
   search(params: SearchParams | string, options?: ClientOptions): Promise<Envelope<SearchPage>>;
   song(params: SongParams, options?: ClientOptions): Promise<Envelope<SongDetail>>;
@@ -282,6 +285,10 @@ export interface MusicApi extends MusicApiClient {
   readonly SOURCES: Source[];
   readonly QUALITIES: Quality[];
   noConflict(): MusicApi;
+}
+
+declare global {
+  var MusicApi: MusicApi;
 }
 
 declare const MusicApi: MusicApi;

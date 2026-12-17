@@ -13,6 +13,7 @@ interface Entry<V> {
   value: V;
   expireAt: number;
   staleUntil: number;
+  refreshAfter: number;
 }
 
 export interface CacheValue<V> {
@@ -63,6 +64,16 @@ export class TtlCache<V> {
     return { value: entry.value, stale: true };
   }
 
+  canRefresh(key: string, now: number): boolean {
+    const entry = this.map.get(key);
+    return entry !== undefined && entry.refreshAfter <= now;
+  }
+
+  deferRefresh(key: string, expected: V, now: number, delayMs: number): void {
+    const entry = this.map.get(key);
+    if (entry && entry.value === expected) entry.refreshAfter = Math.min(entry.staleUntil, now + delayMs);
+  }
+
   delete(key: string): void {
     this.map.delete(key);
   }
@@ -70,7 +81,7 @@ export class TtlCache<V> {
   set(key: string, value: V, ttlMs: number, staleMs: number = 0, now: number = Date.now()): void {
     if (ttlMs <= 0) return;
     this.map.delete(key);
-    this.map.set(key, { value, expireAt: now + ttlMs, staleUntil: now + ttlMs + Math.max(0, staleMs) });
+    this.map.set(key, { value, expireAt: now + ttlMs, staleUntil: now + ttlMs + Math.max(0, staleMs), refreshAfter: 0 });
     while (this.map.size > this.max) {
       const oldest = this.map.keys().next();
       if (oldest.done === true) break;

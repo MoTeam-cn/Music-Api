@@ -2,11 +2,11 @@
 services:
   music-api:
     image: ghcr.nju.edu.cn/moteam-cn/music-api:latest
-    # build: .
+    build: .
     container_name: music-api
     restart: unless-stopped
     ports:
-      - "21983:8802"
+      - "${MUSIC_API_BIND:-127.0.0.1}:21983:8802"
     environment:
       HOST: 0.0.0.0
       PORT: "8802"
@@ -14,9 +14,10 @@ services:
       RATE_LIMIT: "60"
       RATE_BURST: "10"
       CACHE_MAX: "500"
-      TRUST_PROXY: "1"
+      TRUST_PROXY: "${TRUST_PROXY:-0}"
+      TRUST_PROXY_IPS: "${TRUST_PROXY_IPS:-}"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8802/v1/status?origin=healthcheck"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8802/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3

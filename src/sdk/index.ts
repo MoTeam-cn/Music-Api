@@ -1,33 +1,22 @@
-// 浏览器 SDK 静态资源：启动时读取源文件、替换版本号、计算 ETag 与 Last-Modified。
-// 源文件直接以 .js / .d.ts 形式维护，无构建步骤。
-
-import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { VERSION } from '../config.ts';
+import { digest, staticResponse } from '../http/static.ts';
 
-const SCRIPT_URL = new URL('./music-sdk.js', import.meta.url);
-const TYPES_URL = new URL('./music-sdk.d.ts', import.meta.url);
+const entryUrl = new URL('./music-sdk.js', import.meta.url);
+const typesUrl = new URL('./music-sdk.d.ts', import.meta.url);
+const js = 'text/javascript; charset=utf-8';
+const cache = 'public, max-age=300, s-maxage=3600';
+const chunks = ['transport', 'search', 'catalog', 'playback'].map((name) => {
+  const url = new URL('./client/' + name + '.js', import.meta.url);
+  return { name, url, code: readFileSync(url, 'utf8') };
+});
+const entry = readFileSync(entryUrl, 'utf8');
+const build = digest(JSON.stringify([VERSION, entry, ...chunks.map(({ code }) => code)]));
+const substitute = (code: string) => code.replaceAll('__VERSION__', VERSION).replaceAll('__SDK_BUILD__', build);
 
-function etagOf(body: string): string {
-  return '"' + createHash('sha256').update(body).digest('hex').slice(0, 16) + '"';
-}
-
-function mtimeOf(url: URL): Date {
-  try {
-    return statSync(url).mtime;
-  } catch {
-    return new Date();
-  }
-}
-
-function withVersion(source: string): string {
-  return source.split('__VERSION__').join(VERSION);
-}
-
-export const SDK_BODY = withVersion(readFileSync(SCRIPT_URL, 'utf8'));
-export const SDK_ETAG = etagOf(SDK_BODY);
-export const SDK_MTIME = mtimeOf(SCRIPT_URL);
-
-export const SDK_TYPES_BODY = withVersion(readFileSync(TYPES_URL, 'utf8'));
-export const SDK_TYPES_ETAG = etagOf(SDK_TYPES_BODY);
-export const SDK_TYPES_MTIME = mtimeOf(TYPES_URL);
+export const sdkEntry = staticResponse(substitute(entry), js, cache, [entryUrl, ...chunks.map(({ url }) => url)]);
+export const sdkTypes = staticResponse(substitute(readFileSync(typesUrl, 'utf8')), 'text/plain; charset=utf-8', cache, [typesUrl]);
+export const sdkModules = chunks.map(({ name, url, code }) => ({
+  path: '/sdk/' + name + '.js',
+  raw: staticResponse(substitute(code), js, cache, [url]),
+}));

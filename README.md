@@ -20,7 +20,7 @@
 - **四源统一模型**：搜索、详情、歌词、专辑、歌手、歌单、榜单、播放地址，字段一致。
 - **只读、全 GET**：无写操作、无账号、无 Cookie 透传。
 - **JSONP**：`?callback=cb` 返回脚本，浏览器 `<script>` 直接跨域取数；**不设任何 CORS 头**。
-- **浏览器 SDK**：`GET /sdk.js` 一个 `<script>` 引入，内置 JSONP 传输、超时重试、客户端缓存、并发去重、参数校验与播放便捷方法，调用方不用自己拼回调。
+- **浏览器 SDK**：`/sdk.js` 先挂载 `MusicApi`；调用时再加载 JSONP 传输和对应功能，不预下载播放、搜索或详情代码。
 - **合规过滤**：VIP / 付费 / 无版权曲目只返回元数据并标 `available:false`，取播放地址一律 `3002`，不做换源兜底。
 - **零依赖**：运行时只用 Node 内置模块，无构建步骤、无数据库。
 - **工程件**：TTL + LRU 缓存、令牌桶限流、上游超时重试、域名白名单、IP 哈希日志。
@@ -172,7 +172,7 @@ jQuery 直接可用：`$.ajax({ url: '/v1/search', dataType: 'jsonp', data: { q:
 
 - 方法：`search` / `song` / `songUrl`（别名 `url`）/ `lyric` / `album` / `artist` / `playlist` / `rank` / `sources` / `status` / `play` / `request`。
 - 参数：`baseUrl`、`origin`、`source`、`quality`、`timeout`、`retries`、`cache`、`cacheSize`、`cacheTtl`、`throwOnError`、`noCache`、`signal`、`onRequest` / `onResponse` / `onError`；可用 `<script data-*>` 属性预置。
-- `baseUrl` 默认从脚本地址推导，`origin` 默认取站点域名，通常**零配置**即可用。
+- `baseUrl` 默认从脚本地址推导，`origin` 默认取站点域名。反代或自托管时，须同时提供与 `sdk.js` 同级的 `sdk/` 目录；`baseUrl` 只决定接口地址。
 - 类型声明：`GET /sdk.d.ts`；完整文档：[docs/sdk.md](docs/sdk.md)。
 
 ---
@@ -235,12 +235,15 @@ JSONP 模式下 HTTP 恒为 `200`（`<script>` 不看状态码），错误只看
 | `PORT` | 8802 | 端口 |
 | `HOST` | 127.0.0.1 | 对外部署改 0.0.0.0 |
 | `LOG_LEVEL` | info | debug/info/warn/error |
-| `TIMEOUT_MS` | 6000 | 上游超时 |
+| `TIMEOUT_MS` | 6000 | 单次 API 请求的上游总预算，含等候与重试（毫秒） |
 | `RATE_LIMIT` | 60 | 每 IP 每分钟请求数 |
 | `RATE_BURST` | 10 | 突发额度 |
 | `CACHE_MAX` | 500 | 缓存条数上限 |
+| `UPSTREAM_CONCURRENCY` | 4 | 每个来源同时处理的任务数 |
+| `UPSTREAM_QUEUE_MAX` | 24 | 每个来源允许排队的任务数，最多等 1 秒；0 表示不排队 |
 | `SOURCE_DISABLE` | 空 | 逗号分隔，临时下线某源（如 `baidu`） |
-| `TRUST_PROXY` | 0 | 是否采信 X-Forwarded-For |
+| `TRUST_PROXY` | 0 | 仅为显式信任的代理读取代理头 |
+| `TRUST_PROXY_IPS` | 回环地址 | 与服务直接连接的反代 IP，多个用逗号分隔 |
 | `ORIGIN_REQUIRED` | 1 | 是否强制 origin 参数 |
 | `UA_FILTER` | 1 | 是否拦截库默认 UA |
 | `UA_BLOCK` | 内置列表 | 自定义 UA 黑名单，逗号分隔 |
@@ -253,22 +256,23 @@ JSONP 模式下 HTTP 恒为 `200`（`<script>` 不看状态码），错误只看
 
 ### 服务端
 
-- **TTL + LRU**：默认 500 条，过期即失效；命中时 `cost` 为 `0`。
-- **stale-while-revalidate**：过期后 30 秒内先返回旧值、后台刷新，避免抖动与并发打爆上游。
+- **TTL + LRU**：默认 500 条；新鲜缓存命中时 `cost` 为 `0`。
+- **后台刷新**：普通数据过期后可短暂返回旧值；同一查询只启动一次刷新，失败保留旧值直到宽限期结束。
 - **singleflight**：同一 key 的并发未命中只发起一次上游请求，其余请求共享结果（`X-Cache: SHARED`）。
 - **错误不缓存**：失败响应直接透传，不写缓存。
 
 | 接口 | TTL |
 |---|---|
-| `/v1/search`、`/v1/song/url` | 60s |
+| `/v1/search` | 完整结果 60s；部分失败缓存 3s；全部失败不缓存 |
+| `/v1/song/url` | 不缓存，不返回过期地址 |
 | `/v1/status`、`/v1/source` | 5s |
 | `/v1/lyric` | 1h |
 | 其余（song/album/artist/playlist/rank） | 5min |
 
 ### HTTP / CDN
 
-- API 响应带 `Cache-Control: public, max-age=<ttl>, s-maxage=<ttl>, stale-while-revalidate=30`。
-- `X-Cache` 头：`HIT` / `MISS` / `STALE` / `SHARED` / `STATIC`，便于排查。
+- 普通成功响应可按自身 TTL 缓存；播放地址和错误为 `no-store`。
+- `X-Cache` 头：`HIT` / `MISS` / `STALE` / `SHARED` / `BYPASS`，便于排查。
 - `/openapi.json`：`public, max-age=3600, s-maxage=86400`，带强 `ETag` + `Last-Modified`，支持 `304`。
 - `/` 首页：`public, max-age=600, s-maxage=3600`，同样支持 `ETag` / `304`。
 - 所有响应声明 `Vary: Accept-Encoding`；大于 1KB 的响应自动 gzip。
@@ -303,17 +307,20 @@ docker pull ghcr.nju.edu.cn/moteam-cn/music-api:latest
 
 ### 直接运行
 
+要验证本地改动，用 `docker compose up --build`；下方命令运行的是已经发布的镜像。
+
 ```bash
 docker run -d \
   --name music-api \
   --restart unless-stopped \
-  -p 21983:8802 \
+  -p 127.0.0.1:21983:8802 \
   -e HOST=0.0.0.0 \
-  -e TRUST_PROXY=1 \
   ghcr.nju.edu.cn/moteam-cn/music-api:latest
 ```
 
-宿主机访问 `http://127.0.0.1:21983/`；容器内部始终监听 `8802`，只映射宿主端口。
+宿主机访问 `http://127.0.0.1:21983/`。容器用 `/healthz` 探活，不访问上游平台。
+
+Compose 默认只绑定宿主机回环地址。如有独立反代，把实际连接到服务的代理 IP 写入 `TRUST_PROXY_IPS`，再开启 `TRUST_PROXY=1`；不要直接对公网开放源站端口。
 
 > 官方地址把 `ghcr.nju.edu.cn` 换成 `ghcr.io` 即可。私有部署建议加反代 Basic Auth / 内网访问，不要裸奔。
 

@@ -10,9 +10,11 @@ export interface Config {
   rateLimit: number;
   rateBurst: number;
   cacheMax: number;
+  upstreamConcurrency: number;
+  upstreamQueueMax: number;
   sourceDisable: string[];
   trustProxy: boolean;
-  enableStreamProxy: boolean;
+  trustProxyIps: string[];
   requireOrigin: boolean;
   uaFilter: boolean;
   uaBlock: string[];
@@ -78,7 +80,7 @@ function levelEnv(env: Record<string, string | undefined>): LogLevel {
 export function loadConfig(env: Record<string, string | undefined>): Config {
   const disable = (env.SOURCE_DISABLE ?? '')
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => s.trim().toLowerCase())
     .filter((s) => s.length > 0);
   return {
     port: intEnv(env, 'PORT', 8802, 1, 65535),
@@ -88,9 +90,11 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     rateLimit: intEnv(env, 'RATE_LIMIT', 60, 1, 10000),
     rateBurst: intEnv(env, 'RATE_BURST', 10, 0, 1000),
     cacheMax: intEnv(env, 'CACHE_MAX', 500, 10, 100000),
+    upstreamConcurrency: intEnv(env, 'UPSTREAM_CONCURRENCY', 4, 1, 100),
+    upstreamQueueMax: intEnv(env, 'UPSTREAM_QUEUE_MAX', 24, 0, 500),
     sourceDisable: disable,
     trustProxy: boolEnv(env, 'TRUST_PROXY', false),
-    enableStreamProxy: boolEnv(env, 'ENABLE_STREAM_PROXY', false),
+    trustProxyIps: listEnv(env, 'TRUST_PROXY_IPS', ['127.0.0.1', '::1']),
     requireOrigin: boolEnv(env, 'ORIGIN_REQUIRED', true),
     uaFilter: boolEnv(env, 'UA_FILTER', true),
     uaBlock: listEnv(env, 'UA_BLOCK', DEFAULT_UA_BLOCK),

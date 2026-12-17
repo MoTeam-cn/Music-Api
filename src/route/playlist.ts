@@ -3,7 +3,6 @@
 import { Code, fail } from '../core/error.ts';
 import type { Source } from '../core/model.ts';
 import { intParam, requiredString, sourceParam } from '../http/request.ts';
-import { getProvider } from '../provider/index.ts';
 import type { RouteContext, RouteResult } from '../router.ts';
 
 export async function playlistRoute(ctx: RouteContext): Promise<RouteResult> {
@@ -12,7 +11,7 @@ export async function playlistRoute(ctx: RouteContext): Promise<RouteResult> {
   const page = intParam(ctx.query, 'page', 1, 1, 1000);
   const size = intParam(ctx.query, 'size', 50, 1, 100);
 
-  const provider = getProvider(source);
+  const provider = ctx.providers.get(source);
   if (!provider.capability.playlist || provider.playlist === undefined) fail(Code.capability, source + ' does not support playlist');
 
   const detail = await provider.playlist(id, page, size);

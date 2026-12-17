@@ -2,7 +2,7 @@
 // 支持 gzip、HEAD、静态资源 ETag/Last-Modified 与 304。
 
 import type { ServerResponse } from 'node:http';
-import { gzipSync } from 'node:zlib';
+import { gzip } from 'node:zlib';
 import { Code, httpStatusOf } from '../core/error.ts';
 
 export interface Envelope {
@@ -47,6 +47,9 @@ export interface SendOptions {
 export interface RawResponse {
   contentType: string;
   body: string;
+  bytes?: Buffer;
+  gzipBody?: Buffer;
+  gzipEtag?: string;
   cacheControl?: string;
   etag?: string;
   lastModified?: Date;
@@ -59,63 +62,76 @@ export interface RawOptions {
   ifModifiedSince?: string;
 }
 
-const GZIP_MIN = 1024;
+export const GZIP_MIN_BYTES = 1024;
 
-function wantsGzip(acceptEncoding: string | undefined): boolean {
-  return acceptEncoding !== undefined && acceptEncoding.includes('gzip');
+function wantsGzip(header: string | undefined): boolean {
+  let exact: number | undefined;
+  let wildcard = 0;
+  for (const entry of (header ?? '').toLowerCase().split(',')) {
+    const [name, ...params] = entry.trim().split(';');
+    const quality = params.map((part) => part.trim()).find((part) => part.startsWith('q='));
+    const q = quality === undefined ? 1 : Number(quality.slice(2));
+    const weight = Number.isFinite(q) && q >= 0 && q <= 1 ? q : 0;
+    if (name.trim() === 'gzip' || name.trim() === 'x-gzip') exact = Math.max(exact ?? 0, weight);
+    if (name.trim() === '*') wildcard = Math.max(wildcard, weight);
+  }
+  return (exact ?? wildcard) > 0;
 }
 
-function maybeGzip(body: Buffer, acceptEncoding: string | undefined): Buffer {
-  if (body.length < GZIP_MIN || !wantsGzip(acceptEncoding)) return body;
-  return gzipSync(body, { level: 6 });
+function matchesTag(header: string, etag: string | undefined): boolean {
+  if (header.trim() === '*') return true;
+  return etag !== undefined && header.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag);
+}
+
+function writeBody(res: ServerResponse, status: number, headers: Record<string, string>, body: Buffer, head?: boolean): void {
+  if (res.destroyed || res.writableEnded) return;
+  headers['Content-Length'] = String(body.length);
+  res.writeHead(status, headers);
+  res.end(head ? undefined : body);
 }
 
 export function sendRaw(res: ServerResponse, raw: RawResponse, opts: RawOptions = {}): void {
+  const compressed = wantsGzip(opts.acceptEncoding) ? raw.gzipBody : undefined;
+  const etag = compressed ? raw.gzipEtag : raw.etag;
   const headers: Record<string, string> = {
     'Content-Type': raw.contentType,
     'Cache-Control': raw.cacheControl ?? 'public, max-age=300',
     Vary: 'Accept-Encoding',
     'X-Content-Type-Options': 'nosniff',
   };
-  if (raw.etag !== undefined) headers.ETag = raw.etag;
+  if (etag !== undefined) headers.ETag = etag;
   if (raw.lastModified !== undefined) headers['Last-Modified'] = raw.lastModified.toUTCString();
-
-  const inm = opts.ifNoneMatch?.trim();
-  if (raw.etag !== undefined && inm !== undefined && (inm === raw.etag || inm === '*')) {
+  const since = opts.ifModifiedSince === undefined ? NaN : Date.parse(opts.ifModifiedSince);
+  const notModified = opts.ifNoneMatch !== undefined
+    ? matchesTag(opts.ifNoneMatch, etag)
+    : raw.lastModified !== undefined && Number.isFinite(since) && raw.lastModified.getTime() <= since + 999;
+  if (notModified) {
     res.writeHead(304, headers);
     res.end();
     return;
   }
-  if (raw.lastModified !== undefined && opts.ifModifiedSince !== undefined) {
-    const since = Date.parse(opts.ifModifiedSince);
-    if (Number.isFinite(since) && raw.lastModified.getTime() <= since + 999) {
-      res.writeHead(304, headers);
-      res.end();
-      return;
-    }
-  }
-
-  const buf = maybeGzip(Buffer.from(raw.body, 'utf8'), opts.acceptEncoding);
-  if (buf.length !== Buffer.byteLength(raw.body)) headers['Content-Encoding'] = 'gzip';
-  headers['Content-Length'] = String(buf.length);
-  res.writeHead(200, headers);
-  if (opts.head === true) res.end();
-  else res.end(buf);
+  if (compressed) headers['Content-Encoding'] = 'gzip';
+  writeBody(res, 200, headers, compressed ?? raw.bytes ?? Buffer.from(raw.body), opts.head);
 }
 
 export function send(res: ServerResponse, envelope: Envelope, callback?: string, opts: SendOptions = {}): void {
   const out = render(envelope, callback);
-  const buf = maybeGzip(Buffer.from(out.body, 'utf8'), opts.acceptEncoding);
+  const body = Buffer.from(out.body);
   const headers: Record<string, string> = {
     'Content-Type': out.contentType,
-    'Content-Length': String(buf.length),
     'Cache-Control': opts.cacheControl ?? 'no-store',
     Vary: 'Accept-Encoding',
     'X-Content-Type-Options': 'nosniff',
   };
   if (opts.cacheState !== undefined) headers['X-Cache'] = opts.cacheState;
-  if (buf.length !== Buffer.byteLength(out.body)) headers['Content-Encoding'] = 'gzip';
-  res.writeHead(out.status, headers);
-  if (opts.head === true) res.end();
-  else res.end(buf);
+  if (body.length < GZIP_MIN_BYTES || !wantsGzip(opts.acceptEncoding)) {
+    writeBody(res, out.status, headers, body, opts.head);
+    return;
+  }
+  // 动态响应在 zlib 线程池压缩，不挡住同一进程的其他请求。
+  gzip(body, { level: 4 }, (error, result) => {
+    const compressed = !error && result.length < body.length ? result : undefined;
+    if (compressed) headers['Content-Encoding'] = 'gzip';
+    writeBody(res, out.status, headers, compressed ?? body, opts.head);
+  });
 }

@@ -1,5 +1,3 @@
-// 令牌桶限流（按 IP）+ 每源并发闸门。
-
 interface Bucket {
   tokens: number;
   last: number;
@@ -9,64 +7,76 @@ export class TokenBucket {
   private capacity: number;
   private perMs: number;
   private buckets = new Map<string, Bucket>();
+  private maxKeys: number;
+  private lastPrune = -Infinity;
 
-  constructor(capacity: number, perMinute: number) {
+  constructor(capacity: number, perMinute: number, maxKeys = 20_000) {
     this.capacity = capacity;
-    this.perMs = perMinute / 60000;
+    this.perMs = perMinute / 60_000;
+    this.maxKeys = maxKeys;
   }
 
   take(key: string, now: number = Date.now()): boolean {
     let bucket = this.buckets.get(key);
     if (bucket === undefined) {
+      if (this.buckets.size >= this.maxKeys && now - this.lastPrune >= 1000) {
+        this.lastPrune = now;
+        for (const [address, entry] of this.buckets) {
+          if (now - entry.last >= 600_000) this.buckets.delete(address);
+        }
+      }
+      if (this.buckets.size >= this.maxKeys) return false;
       bucket = { tokens: this.capacity, last: now };
       this.buckets.set(key, bucket);
     }
-    const elapsed = now - bucket.last;
+    const elapsed = Math.max(0, now - bucket.last);
     bucket.tokens = Math.min(this.capacity, bucket.tokens + elapsed * this.perMs);
-    bucket.last = now;
+    bucket.last = Math.max(now, bucket.last);
     if (bucket.tokens < 1) return false;
     bucket.tokens -= 1;
-    if (this.buckets.size > 20000) this.prune(now);
     return true;
   }
-
-  private prune(now: number): void {
-    for (const [key, bucket] of this.buckets) {
-      if (now - bucket.last > 600000) this.buckets.delete(key);
-    }
-  }
 }
 
-interface Waiter {
-  grant: () => void;
-  timer: ReturnType<typeof setTimeout>;
-}
+interface Waiter { grant: () => void }
 
 export class Semaphore {
   private free: number;
-  private waiters: Waiter[] = [];
+  private maxQueue: number;
+  private waiters = new Set<Waiter>();
 
-  constructor(size: number) {
+  constructor(size: number, maxQueue = 24) {
     this.free = size;
+    this.maxQueue = maxQueue;
   }
 
-  acquire(timeoutMs: number): Promise<() => void> {
+  acquire(timeoutMs: number, signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.free > 0) {
       this.free -= 1;
       return Promise.resolve(this.releaseFn());
     }
+    if (this.waiters.size >= this.maxQueue) return Promise.reject(new Error('semaphore queue full'));
     return new Promise((resolve, reject) => {
-      const waiter: Waiter = {
-        grant: () => {
-          resolve(this.releaseFn());
-        },
-        timer: setTimeout(() => {
-          const index = this.waiters.indexOf(waiter);
-          if (index >= 0) this.waiters.splice(index, 1);
-          reject(new Error('semaphore timeout'));
-        }, timeoutMs),
+      const clear = () => {
+        this.waiters.delete(waiter);
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
       };
-      this.waiters.push(waiter);
+      const waiter: Waiter = { grant: () => {
+        clear();
+        resolve(this.releaseFn());
+      } };
+      const onAbort = () => {
+        clear();
+        reject(signal?.reason);
+      };
+      const timer = setTimeout(() => {
+        clear();
+        reject(new Error('semaphore timeout'));
+      }, timeoutMs);
+      this.waiters.add(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -75,13 +85,9 @@ export class Semaphore {
     return () => {
       if (released) return;
       released = true;
-      const next = this.waiters.shift();
-      if (next !== undefined) {
-        clearTimeout(next.timer);
-        next.grant();
-      } else {
-        this.free += 1;
-      }
+      const next = this.waiters.values().next().value;
+      if (next !== undefined) next.grant();
+      else this.free += 1;
     };
   }
 }

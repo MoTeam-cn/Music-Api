@@ -1,6 +1,7 @@
 // 极简路由：静态路径表，全部 GET；未知路径 404，方法不符 405。
 
 import type { Config } from './config.ts';
+import type { ProviderRegistry } from './provider/index.ts';
 import type { Source } from './core/model.ts';
 import type { TtlCache } from './http/cache.ts';
 import type { RawResponse } from './http/respond.ts';
@@ -10,6 +11,7 @@ export interface RouteContext {
   config: Config;
   cache: TtlCache<unknown>;
   startedAt: number;
+  providers: ProviderRegistry;
 }
 
 export type RawResult = RawResponse;
@@ -20,6 +22,8 @@ export interface RouteResult {
   raw?: RawResult;
   /** 覆盖该路由默认缓存时长（如 with_url 结果只缓存 60s） */
   ttlMs?: number;
+  staleMs?: number;
+  partial?: boolean;
 }
 
 export type RouteHandler = (ctx: RouteContext) => Promise<RouteResult>;

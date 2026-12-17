@@ -2,7 +2,7 @@
 
 > 适用版本：music-api **0.2.0+**。类型声明：`GET /sdk.d.ts`。
 
-本服务**不设任何 CORS 头**，浏览器跨域只能走 JSONP。手写 JSONP 要自己拼回调名、清理全局函数、处理超时和错误，容易漏。SDK 把这些收进一个 `<script>` 里，站点只传业务参数：
+本服务**不设任何 CORS 头**，浏览器跨域只能走 JSONP。手写 JSONP 要自己拼回调名、清理全局函数、处理超时和错误，容易漏。SDK 用一个 `<script>` 初始化，实际代码在首次调用时加载，站点只传业务参数：
 
 ```html
 <script src="https://your-music-api.example.com/sdk.js"></script>
@@ -31,7 +31,8 @@ SDK 负责：回调命名与清理、`origin` 注入、超时、重试、客户�
 
 - 脚本地址**自动推导** `baseUrl`：`https://api.example.com/sdk.js` → `https://api.example.com`；放在子路径（如 `/static/sdk.js`）时会推导成 `https://api.example.com/static`，此时应显式传 `data-base-url`。
 - `origin` 默认取当前站点 `location.hostname`（无域名时用 `web`），用于服务端区分调用来源；也可用 `data-origin` 覆盖。
-- 只支持**经典脚本**（`<script src>`），不支持 `type="module"` 的 ESM 导入（ESM 跨域需要 CORS，与本服务策略冲突）。
+- 入口和模块都是**经典脚本**。搜索加载 `/sdk/search.js`，详情/歌词/歌单等加载 `/sdk/catalog.js`，播放加载 `/sdk/playback.js`；三者共享 `/sdk/transport.js`。只调用 `request()` 时不加载业务模块。
+- 模块地址以实际引入的 `sdk.js` 为准，不会随 `baseUrl` 改变。反代或自托管时要一起映射 `sdk/`；有 CSP 时，需允许 SDK 文件及 JSONP API 的脚本来源。
 
 ### 1.2 用 `data-*` 属性配置默认值
 
@@ -100,17 +101,17 @@ var tencent = MusicApi.create({ source: 'tencent', origin: 'qq-page', timeout: 8
 | `quality` | Quality | 不传（服务端 `standard`） | 取地址默认音质 |
 | `timeout` | number | `15000` | 单次请求超时（ms） |
 | `retries` | number | `0` | 超时/网络错误重试次数，间隔 250ms×次数 |
-| `cache` | boolean | `true` | 客户端缓存（按接口 TTL，与服务端一致） |
+| `cache` | boolean | `true` | 启用客户端元数据缓存；播放直链不缓存 |
 | `cacheSize` | number | `200` | 缓存条数上限（LRU） |
 | `cacheTtl` | number \| object | 内置 TTL | 自定义缓存时长，可写 `{ '/v1/search': 10000 }` |
 | `throwOnError` | boolean | `true` | 业务错误是否 reject；`false` 时照常 resolve envelope |
-| `noCache` | boolean | `false` | URL 追加时间戳绕过服务端缓存（会产生缓存碎片，慎用） |
+| `noCache` | boolean | `false` | 跳过 SDK 缓存与请求合并，并让服务端跳过缓存读取 |
 | `signal` | AbortSignal | — | 取消请求 |
 | `onRequest` | function | — | 请求发出前回调：`({ path, params, url })` |
 | `onResponse` | function | — | 响应后回调：`(envelope, { path, params, cached })` |
 | `onError` | function | — | 失败回调：`(err)` |
 
-内置客户端缓存 TTL（与服务端一致）：搜索/取地址 60s、歌词 1h、`/v1/source`、`/v1/status` 5s、其余 5min。命中缓存不发请求，`onResponse` 的 `cached` 为 `true`。
+内置客户端缓存 TTL：完整搜索结果 60s、歌词 1h、`/v1/source` 与 `/v1/status` 5s、其他元数据 5min。播放地址和部分失败的搜索结果都不进入 SDK 缓存。命中缓存时不发请求，`onResponse` 的 `cached` 为 `true`。
 
 ---
 
@@ -304,12 +305,12 @@ interface MusicApiError extends Error {
 | 项 | 说明 |
 |---|---|
 | 传输 | JSONP：`<script src="...?callback=__music_api_cb_N_xxx&origin=...">`，回调名每次唯一，完成后从 `window` 删除并移除 `<script>` |
-| 编码 | 参数 `encodeURIComponent`，按 key 排序（与服务端缓存键一致），`undefined`/`null`/空串自动丢弃，布尔转 `1`/`0` |
+| 编码 | 参数 `encodeURIComponent`，按 key 排序，`undefined`/`null`/空串自动丢弃，布尔转 `1`/`0` |
 | 去重 | 相同 `path + params` 的并发请求只发一次，其余共享同一个 Promise |
-| 缓存 | 只缓存 `code === 0` 的 envelope；命中不建 `<script>`；`clearCache()` 可清空 |
+| 缓存 | 缓存成功的元数据；命中不建新的 JSONP `<script>`；`clearCache()` 可清空 |
 | 重试 | 仅对 `9001` / `9002` 重试，`retries` 次，间隔 250ms×次数；业务错误不重试 |
-| `origin` | 每次请求自动带 `origin`；不参与客户端缓存键 |
-| `noCache` | 追加 `_=<timestamp>`，仅用于强制穿透服务端缓存，日常不要用 |
+| `origin` | 每次请求自动带 `origin`；不同接口地址或 `origin` 不共用客户端缓存 |
+| `noCache` | 追加 `_=<timestamp>`；跳过本地缓存与请求合并，不为时间戳建立独立服务端缓存条目 |
 | 兼容性 | 需要 `Promise`、`document`、`addEventListener`；现代浏览器（Chrome/Edge/Firefox/Safari 近年版本）均可 |
 | 安全 | 只读 GET，不持有账号、不读 Cookie、不返回凭据；JSONP 只执行本服务返回的只读 envelope |
 
@@ -336,9 +337,9 @@ SDK 不做的事（刻意保持与服务端一致）：
 ## 9. 部署与版本
 
 - 静态资源路径固定为 `GET /sdk.js`（`Content-Type: text/javascript`）、`GET /sdk.d.ts`（`text/plain`）。
-- 两者都带 `ETag` / `Last-Modified` / `304`，CDN 可缓存：`public, max-age=300, s-maxage=3600`。
+- 入口、声明和模块都带 `ETag` / `Last-Modified`，支持 `304`。入口自动给模块请求附上构建指纹，部署时应同时更新入口和模块。
 - SDK 版本随服务端 `VERSION` 注入，`MusicApi.version` 可读取；升级服务端即生效，站点无需改代码。
-- 源码：`src/sdk/music-sdk.js`；类型：`src/sdk/music-sdk.d.ts`；单测：`test/sdk.test.ts`（vm + DOM 桩，不联网）。
+- 入口：`src/sdk/music-sdk.js`；模块：`src/sdk/client/`；类型：`src/sdk/music-sdk.d.ts`；单测：`test/sdk.test.ts`（vm + DOM 桩，不联网）。
 
 ---
 

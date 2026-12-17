@@ -2,7 +2,10 @@
 
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { brotliDecompress, gunzip, inflate } from 'node:zlib';
+import { budget, timeoutError, withDeadline } from './budget.ts';
 import { AppError, Code } from '../core/error.ts';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -39,17 +42,27 @@ export interface RequestOptions {
 interface RawResponse {
   status: number;
   body: Buffer;
-  encoding: string | undefined;
+  encoding?: string;
+  retryAfter?: string;
 }
+
+const MAX_WIRE_BYTES = 4 * 1024 * 1024;
+const MAX_DECODED_BYTES = 8 * 1024 * 1024;
+const decompress = {
+  br: promisify(brotliDecompress),
+  gzip: promisify(gunzip),
+  deflate: promisify(inflate),
+} as const;
 
 function assertTarget(target: URL, allowHttp: boolean): void {
   const okProtocol = target.protocol === 'https:' || (allowHttp && target.protocol === 'http:');
   if (!okProtocol) throw new AppError(Code.upstream, 'protocol not allowed');
-  if (!HOSTS.has(target.hostname)) throw new AppError(Code.upstream, 'host not allowed: ' + target.hostname);
+  if (!HOSTS.has(target.hostname) || target.username || target.password || target.port) {
+    throw new AppError(Code.upstream, 'host not allowed');
+  }
 }
 
-function once(target: URL, opts: RequestOptions): Promise<RawResponse> {
-  const timeoutMs = opts.timeoutMs ?? 6000;
+function once(target: URL, opts: RequestOptions, signal: AbortSignal): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
     const lib = target.protocol === 'https:' ? httpsRequest : httpRequest;
     const headers: Record<string, string> = {
@@ -59,50 +72,55 @@ function once(target: URL, opts: RequestOptions): Promise<RawResponse> {
       ...(opts.headers ?? {}),
     };
     if (opts.body !== undefined) headers['Content-Length'] = String(Buffer.byteLength(opts.body));
-    const req = lib(target, { method: opts.method ?? 'GET', headers }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () => {
-        resolve({
-          status: res.statusCode ?? 0,
-          body: Buffer.concat(chunks),
-          encoding: typeof res.headers['content-encoding'] === 'string' ? res.headers['content-encoding'] : undefined,
-        });
-      });
+    const req = lib(target, { method: opts.method ?? 'GET', headers, signal }, res => {
+      const status = res.statusCode ?? 0;
       res.on('error', reject);
-    });
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error('timeout'));
+      if (status < 200 || status >= 300) {
+        resolve({ status, body: Buffer.alloc(0), retryAfter: res.headers['retry-after'] });
+        res.destroy();
+        return;
+      }
+      const overflow = () => {
+        reject(new AppError(Code.upstream, 'upstream response too large'));
+        res.destroy();
+      };
+      if (Number(res.headers['content-length']) > MAX_WIRE_BYTES) {
+        overflow();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let received = 0;
+      res.on('data', (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > MAX_WIRE_BYTES) overflow();
+        else chunks.push(chunk);
+      });
+      res.on('end', () => resolve({ status, body: Buffer.concat(chunks, received), encoding: res.headers['content-encoding'] }));
     });
     req.on('error', reject);
-    if (opts.body !== undefined) req.write(opts.body);
-    req.end();
+    req.end(opts.body);
   });
 }
 
-function decodeBody(raw: RawResponse): Buffer {
-  const encoding = raw.encoding ?? '';
+async function decodeBody(raw: RawResponse): Promise<Buffer> {
+  const encoding = raw.encoding?.trim().toLowerCase();
+  if (!encoding || encoding === 'identity') return raw.body;
+  const decode = encoding === 'br' || encoding === 'gzip' || encoding === 'deflate' ? decompress[encoding] : undefined;
+  if (decode === undefined) throw new AppError(Code.upstreamParse, 'unsupported upstream encoding');
   try {
-    if (encoding.includes('br')) return brotliDecompressSync(raw.body);
-    if (encoding.includes('gzip')) return gunzipSync(raw.body);
-    if (encoding.includes('deflate')) return inflateSync(raw.body);
+    return await decode(raw.body, { maxOutputLength: MAX_DECODED_BYTES });
   } catch {
-    return raw.body;
+    throw new AppError(Code.upstreamParse, 'upstream decompression failed');
   }
-  return raw.body;
 }
 
-function toAppError(err: unknown): AppError {
-  if (err instanceof AppError) return err;
-  const message = err instanceof Error ? err.message : String(err);
-  if (message.includes('timeout')) return new AppError(Code.upstreamTimeout, 'upstream timeout');
-  return new AppError(Code.upstream, 'upstream failed: ' + message);
+function retryDelay(header: string | undefined, attempt: number): number {
+  const regular = 200 * (attempt + 1);
+  if (!header) return regular;
+  const seconds = Number(header);
+  const instructed = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+  return Number.isFinite(instructed) ? Math.max(regular, instructed) : regular;
 }
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export function parseJsonText(text: string): unknown {
   const trimmed = text.trim();
   if (trimmed === '') throw new AppError(Code.upstreamParse, 'empty upstream body');
@@ -122,31 +140,47 @@ export function parseJsonText(text: string): unknown {
   }
 }
 
-export async function requestText(url: string, opts: RequestOptions = {}): Promise<string> {
+export async function requestText(url: string, opts: RequestOptions = {}, send: typeof once = once): Promise<string> {
   const target = new URL(url);
   assertTarget(target, opts.allowHttp === true);
-  const retries = opts.retries ?? 2;
-  let lastError: AppError = new AppError(Code.upstream, 'upstream failed');
-  for (let attempt = 0; attempt <= retries; attempt += 1) {
-    try {
-      const res = await once(target, opts);
-      if (res.status >= 200 && res.status < 300) return decodeBody(res).toString('utf8');
-      const retriable = res.status >= 500 || res.status === 429;
-      const error = new AppError(Code.upstream, 'upstream status ' + res.status);
-      if (!retriable) throw error;
-      lastError = error;
-    } catch (err) {
-      const appErr = toAppError(err);
-      if (appErr.code === Code.upstream && !String(appErr.message).includes('status 5')) {
-        lastError = appErr;
-        if (String(appErr.message).includes('status 4')) throw appErr;
-      } else {
-        lastError = appErr;
+  // POST 默认不重试；确认幂等的调用方可显式指定。
+  const retries = Math.min(2, Math.max(0, Math.trunc(opts.retries ?? (opts.method === 'POST' ? 0 : 1))));
+  const parent = budget();
+  const timeoutMs = opts.timeoutMs ?? (parent ? Math.max(1, parent.deadline - performance.now()) : 6000);
+  return withDeadline(timeoutMs, async () => {
+    const active = budget()!;
+    let lastError = new AppError(Code.upstream, 'upstream failed');
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      if (active.signal.aborted) throw timeoutError();
+      let delay = retryDelay(undefined, attempt);
+      let raw: RawResponse | undefined;
+      try {
+        raw = await send(target, opts, active.signal);
+      } catch (error) {
+        if (active.signal.aborted) throw timeoutError();
+        if (error instanceof AppError) throw error;
+        lastError = new AppError(Code.upstream, 'upstream connection failed');
+      }
+      if (raw) {
+        if (raw.status >= 200 && raw.status < 300) {
+          if (raw.body.length > MAX_WIRE_BYTES) throw new AppError(Code.upstream, 'upstream response too large');
+          return (await decodeBody(raw)).toString('utf8');
+        }
+        lastError = new AppError(Code.upstream, 'upstream status ' + raw.status);
+        if (raw.status !== 429 && raw.status !== 500 && raw.status !== 502 && raw.status !== 503 && raw.status !== 504) {
+          throw lastError;
+        }
+        delay = retryDelay(raw.retryAfter, attempt);
+      }
+      if (attempt >= retries || delay >= active.deadline - performance.now()) break;
+      try {
+        await sleep(delay, undefined, { signal: active.signal });
+      } catch {
+        throw timeoutError();
       }
     }
-    if (attempt < retries) await sleep(200 * (attempt + 1));
-  }
-  throw lastError;
+    throw lastError;
+  });
 }
 
 export async function requestJson<T = unknown>(url: string, opts: RequestOptions = {}): Promise<T> {

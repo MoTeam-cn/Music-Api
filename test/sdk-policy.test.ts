@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { makeEnv, ok, parseQuery, pending, pendingScripts, respond, sleep } from './sdk-fixture.ts';
+import { fixtureBuild, makeEnv, ok, parseQuery, pending, pendingScripts, respond, sleep } from './sdk-fixture.ts';
 
 test('entry is synchronous and inert before the first valid call; chunks stay beside the exact script', async () => {
   const e = makeEnv({
@@ -27,7 +27,7 @@ test('entry is synchronous and inert before the first valid call; chunks stay be
   assert.deepEqual(e.assets.map((entry) => entry.name), ['transport']);
   assert.equal(e.assets[0].script.nonce, 'sdk-nonce');
   const chunk = new URL(e.assets[0].script.src);
-  assert.equal(chunk.href, 'https://assets.test/a/sdk/transport.js?v=__VERSION__');
+  assert.equal(chunk.href, 'https://assets.test/a/sdk/' + fixtureBuild + '/transport.js');
   respond(e, ok({ healthy: true }));
   await first;
 
@@ -59,7 +59,7 @@ test('entry tag fallback works and does not use the configured data API for chun
   assert.equal(e.api.options.baseUrl, 'https://legacy-api.test');
   const task = e.api.status();
   assert.match((await pending(e)).src, /^https:\/\/legacy-api\.test\/v1\/status\?/);
-  assert.match(e.assets[0].script.src, /^https:\/\/assets\.test\/sdk\/transport\.js\?/);
+  assert.equal(e.assets[0].script.src, 'https://assets.test/sdk/' + fixtureBuild + '/transport.js');
   respond(e, ok({}));
   await task;
 });
@@ -84,8 +84,8 @@ test('independent created clients share loaded modules, not response caches', as
 test('failed and invalid module loads can retry without reloading a successful chunk', async () => {
   const env = makeEnv({
     moduleFault(name, attempt) {
-      if (name === 'search' && attempt === 1) return 'error';
-      if (name === 'search' && attempt === 2) return 'empty';
+      if (name === 'search' && attempt <= 2) return 'error';
+      if (name === 'search' && attempt === 3) return 'empty';
     },
   });
   let notified = 0;
@@ -96,7 +96,10 @@ test('failed and invalid module loads can retry without reloading a successful c
   assert.equal(env.scripts.length, 0);
   const third = env.api.search('third');
   await pending(env);
-  assert.deepEqual(env.assets.map(({ name }) => name), ['transport', 'search', 'search', 'search']);
+  assert.deepEqual(env.assets.map(({ name }) => name), ['transport', 'search', 'search', 'search', 'search']);
+  assert.deepEqual(env.assets.filter(({ name }) => name === 'search').map(({ script }) => new URL(script.src).pathname), [
+    '/sdk/' + fixtureBuild + '/search.js', '/sdk/search.js', '/sdk/' + fixtureBuild + '/search.js', '/sdk/' + fixtureBuild + '/search.js',
+  ]);
   respond(env, ok({ list: [] }));
   await third;
 });
@@ -283,4 +286,55 @@ test('partial search results never become the complete-response cache', async ()
   assert.equal((await complete).data.list.length, 2);
   assert.equal((await env.api.search('recover')).data.list.length, 2);
   assert.equal(env.scripts.length, 0);
+});
+
+test('an expired hash has one same-directory fallback shared by callers', async () => {
+  const env = makeEnv({
+    src: 'https://cdn.test/embed/sdk.js?old=/other/',
+    attrs: { 'base-url': 'https://data.test/v' },
+    moduleFault(_, __, build) { return build ? 'error' : undefined; },
+  });
+  const first = env.api.status();
+  const second = env.api.status();
+  const script = await pending(env);
+  assert.match(script.src, /^https:\/\/data\.test\/v\/v1\/status\?/);
+  assert.deepEqual(env.assets.map(({ script: asset }) => asset.src), [
+    'https://cdn.test/embed/sdk/' + fixtureBuild + '/transport.js',
+    'https://cdn.test/embed/sdk/transport.js',
+  ]);
+  respond(env, ok({ fine: true }));
+  assert.equal((await first).data.fine, true);
+  assert.equal((await second).data.fine, true);
+  env.api.clearCache();
+  const after = env.api.status();
+  await pending(env);
+  assert.equal(env.assets.length, 2, 'the compatible module is already present');
+  respond(env, ok({ fine: true }));
+  await after;
+});
+
+test('fallback still rejects the wrong module name or ABI and leaves it retryable', async () => {
+  for (const wrong of ['wrong-name', 'wrong-abi', 'bad-shape'] as const) {
+    const env = makeEnv({
+      moduleFault(_name, attempt, build) { return build ? 'error' : attempt === 2 ? wrong : undefined; },
+    });
+    await assert.rejects(env.api.status(), (err: any) => err.code === 9002 && err.module === 'transport');
+    assert.equal(env.assets.length, 2, 'no further compatibility attempts after invalid registration');
+    assert.equal(env.scripts.length, 0);
+    const next = env.api.status();
+    await pending(env);
+    respond(env, ok({ recovered: true }));
+    assert.equal((await next).data.recovered, true);
+    assert.equal(env.assets.length, 4);
+  }
+});
+
+test('invalid loaded hash is not mistaken for a retired hash; bare SDK uses only the fixed route', async () => {
+  const env = makeEnv({ moduleFault: () => 'wrong-abi' });
+  await assert.rejects(env.api.status(), (err: any) => err.code === 9002);
+  assert.deepEqual(env.assets.map(({ script }) => new URL(script.src).pathname), ['/sdk/' + fixtureBuild + '/transport.js']);
+
+  const bare = makeEnv({ build: '__SDK_BUILD__', moduleFault: () => 'error' });
+  await assert.rejects(bare.api.status(), (err: any) => err.code === 9002);
+  assert.deepEqual(bare.assets.map(({ script }) => new URL(script.src).pathname), ['/sdk/transport.js']);
 });

@@ -177,19 +177,22 @@ test('json and static bodies are gzipped when accepted', async () => {
   }
 });
 
-test('SDK entry, fixed modules and typings serve raw with validators and no CORS', async () => {
+test('SDK uses revalidated entry and immutable content-keyed chunks without CORS', async () => {
   const app = await start();
   try {
     const sdk = await fetch(app.base + '/sdk.js', { headers: { 'user-agent': UA } });
     assert.equal(sdk.status, 200);
     assert.ok((sdk.headers.get('content-type') ?? '').startsWith('text/javascript'));
     assert.equal(sdk.headers.get('access-control-allow-origin'), null);
-    assert.match(sdk.headers.get('cache-control') ?? '', /s-maxage=3600/);
+    assert.equal(sdk.headers.get('cache-control'), 'public, no-cache, must-revalidate');
+    assert.equal(sdk.headers.get('last-modified'), null);
     assert.equal(sdk.headers.get('vary'), 'Accept-Encoding');
     const body = await sdk.text();
     assert.ok(body.includes('root.MusicApi = api'));
     assert.ok(!body.includes('__music_api_cb_'));
     assert.ok(!body.includes('__SDK_BUILD__'));
+    const hash = body.match(/var BUILD = '([a-f0-9]{16})'/)?.[1];
+    assert.ok(hash);
     assert.ok(body.includes("var VERSION = '0.2.0'"));
     assert.ok(!body.includes('__VERSION__'));
 
@@ -199,24 +202,38 @@ test('SDK entry, fixed modules and typings serve raw with validators and no CORS
     assert.equal(cached.status, 304);
     assert.equal(await cached.text(), '');
 
+    const byDate = await fetch(app.base + '/sdk.js', {
+      headers: { 'user-agent': UA, 'if-modified-since': 'Wed, 01 Jan 2042 00:00:00 GMT' },
+    });
+    assert.equal(byDate.status, 200);
+    await byDate.text();
+
     for (const name of ['transport', 'search', 'catalog', 'playback']) {
-      const url = app.base + '/sdk/' + name + '.js?v=fixture';
+      const url = app.base + '/sdk/' + hash + '/' + name + '.js';
       const module = await fetch(url, { headers: { 'user-agent': UA } });
       assert.equal(module.status, 200);
       assert.match(module.headers.get('content-type') ?? '', /^text\/javascript/);
       assert.equal(module.headers.get('access-control-allow-origin'), null);
-      assert.match(module.headers.get('cache-control') ?? '', /s-maxage=3600/);
+      assert.equal(module.headers.get('cache-control'), 'public, max-age=31536000, immutable');
       const code = await module.text();
       assert.ok(code.includes("install('" + name + "'"));
       if (name === 'transport') assert.ok(code.includes('__music_api_cb_'));
       const tag = module.headers.get('etag');
       assert.ok(tag);
+      const legacy = await fetch(app.base + '/sdk/' + name + '.js?v=older', { headers: { 'user-agent': UA } });
+      assert.equal(legacy.status, 200);
+      assert.equal(legacy.headers.get('cache-control'), 'public, no-cache, must-revalidate');
+      assert.equal(legacy.headers.get('last-modified'), null);
+      assert.equal(legacy.headers.get('etag'), tag);
+      assert.equal(await legacy.text(), code);
       const hit = await fetch(url, { headers: { 'user-agent': UA, 'if-none-match': tag } });
       assert.equal(hit.status, 304);
       assert.equal(await hit.text(), '');
     }
-    const unknown = await fetch(app.base + '/sdk/unlisted.js', { headers: { 'user-agent': UA } });
+    const oldHash = hash === 'a'.repeat(16) ? 'b'.repeat(16) : 'a'.repeat(16);
+    const unknown = await fetch(app.base + '/sdk/' + oldHash + '/transport.js', { headers: { 'user-agent': UA } });
     assert.equal(unknown.status, 404);
+    assert.equal(unknown.headers.get('cache-control'), 'no-store');
 
     const types = await fetch(app.base + '/sdk.d.ts', { headers: { 'user-agent': UA } });
     assert.equal(types.status, 200);

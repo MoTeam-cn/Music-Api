@@ -18,7 +18,8 @@
   var entry = findEntry(doc);
   var fallback = root && root.location && root.location.origin;
   var entryBase = entry && entry.src ? directory(entry.src) : (fallback && fallback !== 'null' ? directory(fallback + '/') : '');
-  var versionKey = encodeURIComponent(BUILD.charAt(0) === '_' ? VERSION : BUILD);
+  var chunkBase = entryBase + '/sdk/';
+  var hashedBase = /^[0-9a-f]{16}$/.test(BUILD) ? chunkBase + BUILD + '/' : chunkBase;
 
   function findEntry(document) {
     if (!document) return null;
@@ -151,9 +152,8 @@
     newScript: newScript, scriptParent: scriptParent, removeScript: removeScript
   };
 
-  function load(name) {
-    if (chunks[name]) return chunks[name];
-    var pending = new Promise(function (resolve, reject) {
+  function download(name, url, fallbackUrl) {
+    return new Promise(function (resolve, reject) {
       var parent = scriptParent();
       if (!parent) {
         reject(error(CODE.env, 'document is not available', { module: name }));
@@ -162,17 +162,21 @@
       var script = newScript();
       var factory;
       var completed = false;
-      script.src = entryBase + '/sdk/' + files[name] + '?v=' + versionKey;
-      // 挂在本次插入的 script 上：同页换版本或来源不会串模块。
+      script.src = url;
+      // 注册名和版本化的挂钩必须对应当前 script。
       script[INSTALL] = function (id, install) {
         if (id === name && !factory && typeof install === 'function') factory = install;
       };
-      function finish(err, value) {
-        if (completed) return;
+      function clean() {
+        if (completed) return false;
         completed = true;
         clearTimeout(timer);
         delete script[INSTALL];
         removeScript(script);
+        return true;
+      }
+      function finish(err, value) {
+        if (!clean()) return;
         if (err) reject(err);
         else resolve(value);
       }
@@ -191,13 +195,23 @@
           finish(error(CODE.network, 'invalid SDK module: ' + name, { module: name }));
         }
       };
+      function loadError() {
+        return error(CODE.network, 'SDK module load failed: ' + name, { module: name });
+      }
       script.onerror = function () {
-        finish(error(CODE.network, 'SDK module load failed: ' + name, { module: name }));
+        // 旧页面的哈希可能已经下线；跨域 script 不会告知具体状态码。
+        if (!fallbackUrl) { finish(loadError()); return; }
+        if (clean()) resolve(download(name, fallbackUrl));
       };
-      try { parent.appendChild(script); } catch (_) { script.onerror && script.onerror(); }
+      try { parent.appendChild(script); } catch (_) { finish(loadError()); }
     });
-    // 只记成功和正在加载的模块。断网后的下一次调用可以重试。
-    var tracked = pending.catch(function (err) {
+  }
+
+  function load(name) {
+    if (chunks[name]) return chunks[name];
+    var compat = hashedBase !== chunkBase ? chunkBase + files[name] : undefined;
+    // 只保留加载中及成功的模块；失败后允许下一次调用重新加载。
+    var tracked = download(name, hashedBase + files[name], compat).catch(function (err) {
       if (chunks[name] === tracked) delete chunks[name];
       throw err;
     });

@@ -31,7 +31,7 @@ SDK 负责：回调命名与清理、`origin` 注入、超时、重试、客户�
 
 - 脚本地址**自动推导** `baseUrl`：`https://api.example.com/sdk.js` → `https://api.example.com`；放在子路径（如 `/static/sdk.js`）时会推导成 `https://api.example.com/static`，此时应显式传 `data-base-url`。
 - `origin` 默认取当前站点 `location.hostname`（无域名时用 `web`），用于服务端区分调用来源；也可用 `data-origin` 覆盖。
-- 入口和模块都是**经典脚本**。搜索加载 `/sdk/search.js`，详情/歌词/歌单等加载 `/sdk/catalog.js`，播放加载 `/sdk/playback.js`；三者共享 `/sdk/transport.js`。只调用 `request()` 时不加载业务模块。
+- 入口和模块都是**经典脚本**。模块路径形如 `/sdk/<构建 hash>/transport.js`，搜索、详情和播放分别加载 `search.js`、`catalog.js`、`playback.js`，共用传输模块。只调用 `request()` 时不加载业务模块。
 - 模块地址以实际引入的 `sdk.js` 为准，不会随 `baseUrl` 改变。反代或自托管时要一起映射 `sdk/`；有 CSP 时，需允许 SDK 文件及 JSONP API 的脚本来源。
 
 ### 1.2 用 `data-*` 属性配置默认值
@@ -337,7 +337,9 @@ SDK 不做的事（刻意保持与服务端一致）：
 ## 9. 部署与版本
 
 - 静态资源路径固定为 `GET /sdk.js`（`Content-Type: text/javascript`）、`GET /sdk.d.ts`（`text/plain`）。
-- 入口、声明和模块都带 `ETag` / `Last-Modified`，支持 `304`。入口自动给模块请求附上构建指纹，部署时应同时更新入口和模块。
+- 调用方始终保留 `<script src="/sdk.js"></script>`（跨域时用 API 域名），无需改文件名或手填版本。入口和声明用 `ETag` 重新验证，内容没变返回 `304`。
+- 模块路径的 hash 由分片内容生成，带 hash 的文件可缓存一年。旧页面的 hash 不再可用时，SDK 仅重试一次同站的不带 hash 的分片路径；兼容路径也必须重新验证。
+- 反代要保留 `/sdk/*` 的完整路径。CDN 必须遵守源站 `Cache-Control`，不要对固定入口强设缓存。第一次迁移若仍能拿到旧入口，只清理已有的 SDK 固定路径缓存，不必清全站。
 - SDK 版本随服务端 `VERSION` 注入，`MusicApi.version` 可读取；升级服务端即生效，站点无需改代码。
 - 入口：`src/sdk/music-sdk.js`；模块：`src/sdk/client/`；类型：`src/sdk/music-sdk.d.ts`；单测：`test/sdk.test.ts`（vm + DOM 桩，不联网）。
 

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../src/sdk/music-sdk.js', import.meta.url), 'utf8');
+export const fixtureBuild = '123456789abcdef0';
 const names = ['transport', 'search', 'catalog', 'playback'] as const;
 export type ModuleName = typeof names[number];
 const modules = new Map(names.map((name) => [name, readFileSync(new URL('../src/sdk/client/' + name + '.js', import.meta.url), 'utf8')]));
@@ -40,7 +41,8 @@ interface EnvOptions {
   extraScripts?: Array<{ src: string }>;
   legacyBase?: string;
   nonce?: string;
-  moduleFault?: (name: ModuleName, attempt: number) => 'error' | 'empty' | undefined;
+  build?: string;
+  moduleFault?: (name: ModuleName, attempt: number, build: string | undefined) => 'error' | 'empty' | 'wrong-name' | 'wrong-abi' | 'bad-shape' | undefined;
 }
 
 export function makeEnv(options: EnvOptions = {}): Env {
@@ -66,21 +68,27 @@ export function makeEnv(options: EnvOptions = {}): Env {
     appendChild(child): void {
       child.parentNode = parent;
       const url = new URL(child.src, sandbox.location.origin);
-      const asset = /\/sdk\/(transport|search|catalog|playback)\.js$/.exec(url.pathname);
+      const asset = /\/sdk\/(?:([a-f0-9]{16})\/)?(transport|search|catalog|playback)\.js$/.exec(url.pathname);
       if (!asset) {
         scripts.push(child);
         return;
       }
-      const name = asset[1] as ModuleName;
+      const build = asset[1];
+      const name = asset[2] as ModuleName;
       assets.push({ name, script: child });
       const attempt = assets.filter((item) => item.name === name).length;
       queueMicrotask(() => {
-        const fault = options.moduleFault?.(name, attempt);
+        const fault = options.moduleFault?.(name, attempt, build);
         if (fault === 'error') { child.onerror?.(); return; }
         if (fault !== 'empty') {
           const previous = sandbox.document.currentScript;
           sandbox.document.currentScript = child;
-          try { vm.runInContext(modules.get(name)!, sandbox, { filename: name + '.js' }); }
+          const registration = fault === 'wrong-abi' ? '__musicApiInstall_v2__' : '__musicApiInstall_v1__';
+          const payload = fault === 'wrong-name' || fault === 'wrong-abi' || fault === 'bad-shape'
+            ? 'if (document.currentScript.' + registration + ') document.currentScript.' + registration + '(' +
+              JSON.stringify(fault === 'wrong-name' ? 'other' : name) + ', function () { return {}; });'
+            : modules.get(name)!;
+          try { vm.runInContext(payload, sandbox, { filename: name + '.js' }); }
           finally { sandbox.document.currentScript = previous; }
         }
         child.onload?.();
@@ -107,7 +115,8 @@ export function makeEnv(options: EnvOptions = {}): Env {
   sandbox.window = sandbox;
   sandbox.self = sandbox;
   vm.createContext(sandbox);
-  vm.runInContext(source, sandbox, { filename: 'music-sdk.js' });
+  const boot = source.replace('__SDK_BUILD__', options.build ?? fixtureBuild);
+  vm.runInContext(boot, sandbox, { filename: 'music-sdk.js' });
   return { sandbox, scripts, removed, assets, api: sandbox.MusicApi };
 }
 

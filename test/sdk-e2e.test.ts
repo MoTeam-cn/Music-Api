@@ -27,16 +27,25 @@ async function startServer(): Promise<Running> {
 interface Browser {
   api: any;
   requests: URL[];
+  statuses: Map<string, number>;
+  build: string;
 }
 
-async function browser(baseUrl: string): Promise<Browser> {
+async function browser(baseUrl: string, retired = false): Promise<Browser> {
   const entry = new URL('/sdk.js', baseUrl);
   const headers = { 'user-agent': UA, 'sec-fetch-mode': 'no-cors' };
   const initial = await fetch(entry, { headers });
   assert.equal(initial.status, 200);
   assert.match(initial.headers.get('content-type') ?? '', /javascript/);
   assert.equal(initial.headers.get('access-control-allow-origin'), null);
+  const source = await initial.text();
+  const match = /var BUILD = '([a-f0-9]{16})'/.exec(source);
+  assert.ok(match, 'served bootstrap must contain its content hash');
+  const active = match[1];
+  const build = retired ? (active[0] === '0' ? '1' : '0') + active.slice(1) : active;
+  const boot = retired ? source.replace(match[0], "var BUILD = '" + build + "'") : source;
   const requests: URL[] = [];
+  const statuses = new Map<string, number>();
   const sandbox: Record<string, any> = {
     console, setTimeout, clearTimeout, URL,
     location: { hostname: 'embed.example', origin: 'https://embed.example' },
@@ -54,6 +63,7 @@ async function browser(baseUrl: string): Promise<Browser> {
       setTimeout(() => {
         fetch(url, { headers })
           .then(async (res) => {
+            statuses.set(url.pathname, res.status);
             if (!res.ok && !url.searchParams.has('callback')) throw new Error('chunk request failed: ' + res.status);
             assert.equal(res.headers.get('access-control-allow-origin'), null);
             const body = await res.text();
@@ -84,14 +94,14 @@ async function browser(baseUrl: string): Promise<Browser> {
   };
 
   vm.createContext(sandbox);
-  vm.runInContext(await initial.text(), sandbox, { filename: entry.pathname });
-  return { api: sandbox.MusicApi, requests };
+  vm.runInContext(boot, sandbox, { filename: entry.pathname });
+  return { api: sandbox.MusicApi, requests, statuses, build };
 }
 
 test('served SDK bootstraps without another request; status loads transport only', async () => {
   const app = await startServer();
   try {
-    const { api, requests } = await browser(app.base);
+    const { api, requests, build } = await browser(app.base);
     assert.equal(api.options.baseUrl, app.base);
     assert.equal(api.options.origin, 'embed.example');
     assert.equal(api.version, VERSION);
@@ -101,8 +111,8 @@ test('served SDK bootstraps without another request; status loads transport only
     assert.equal(res.code, 0);
     assert.equal(res.data.version, VERSION);
     assert.equal(res.data.notice.length > 0, true);
-    assert.deepEqual(requests.map((u) => u.pathname), ['/sdk/transport.js', '/v1/status']);
-    assert.match(requests[0].searchParams.get('v') ?? '', /^[a-f0-9]{8,}$/);
+    assert.deepEqual(requests.map((u) => u.pathname), ['/sdk/' + build + '/transport.js', '/v1/status']);
+    assert.equal(requests[0].search, '');
     assert.ok(requests[1].searchParams.has('callback'));
     assert.equal(requests[1].searchParams.get('origin'), 'embed.example');
 
@@ -113,7 +123,7 @@ test('served SDK bootstraps without another request; status loads transport only
     await assert.rejects(api.song({ source: 'bad', id: '1' }), (err: any) => err.code === 1002 && err.source === undefined);
     const soft = await api.song({ source: 'bad', id: '1' }, { throwOnError: false });
     assert.equal(soft.code, 1002);
-    assert.deepEqual(requests.slice(2).map((u) => u.pathname), ['/sdk/catalog.js', '/v1/song', '/v1/song']);
+    assert.deepEqual(requests.slice(2).map((u) => u.pathname), ['/sdk/' + build + '/catalog.js', '/v1/song', '/v1/song']);
     assert.equal(requests[2].search, requests[0].search);
   } finally {
     await app.close();
@@ -123,19 +133,17 @@ test('served SDK bootstraps without another request; status loads transport only
 test('search and playback independently load their files via JSONP, without hitting a provider', async () => {
   const app = await startServer();
   try {
-    const { api, requests } = await browser(app.base);
+    const { api, requests, build } = await browser(app.base);
     const invalid = { throwOnError: false };
     const search = await api.search({ q: 'offline', source: 'bad' }, invalid);
     assert.equal(search.code, 1002);
     const url = await api.songUrl({ source: 'bad', id: '1' }, invalid);
     assert.equal(url.code, 1002);
-    assert.equal(requests.some(({ pathname }) => pathname === '/sdk/catalog.js'), false);
+    assert.equal(requests.some(({ pathname }) => pathname.endsWith('/catalog.js')), false);
     assert.deepEqual(requests.map((u) => u.pathname).sort(), [
-      '/sdk/playback.js', '/sdk/search.js', '/sdk/transport.js', '/v1/search', '/v1/song/url',
+      '/sdk/' + build + '/playback.js', '/sdk/' + build + '/search.js', '/sdk/' + build + '/transport.js', '/v1/search', '/v1/song/url',
     ]);
-    const versions = requests.filter(({ pathname }) => pathname.startsWith('/sdk/')).map((u) => u.search);
-    assert.equal(new Set(versions).size, 1);
-    assert.ok(versions[0].length > 3);
+    assert.ok(requests.filter(({ pathname }) => pathname.startsWith('/sdk/')).every(({ search }) => search === ''));
   } finally {
     await app.close();
   }
@@ -144,9 +152,29 @@ test('search and playback independently load their files via JSONP, without hitt
 test('the raw entry still surfaces server-side param errors without network upstream', async () => {
   const app = await startServer();
   try {
-    const { api, requests } = await browser(app.base);
+    const { api, requests, build } = await browser(app.base);
     await assert.rejects(api.request('/v1/playlist', { source: 'netease', id: '1', page: 0 }), (err: any) => err.code === 1001);
-    assert.deepEqual(requests.map((u) => u.pathname), ['/sdk/transport.js', '/v1/playlist']);
+    assert.deepEqual(requests.map((u) => u.pathname), ['/sdk/' + build + '/transport.js', '/v1/playlist']);
+  } finally {
+    await app.close();
+  }
+});
+
+test('an old bootstrap makes one fixed-route retry after the actual hashed URL returns 404', async () => {
+  const app = await startServer();
+  try {
+    const { api, requests, statuses, build } = await browser(app.base, true);
+    const first = api.status();
+    const second = api.status();
+    assert.equal((await first).code, 0);
+    assert.equal((await second).code, 0);
+    const unavailable = '/sdk/' + build + '/transport.js';
+    const compat = '/sdk/transport.js';
+    assert.deepEqual(requests.map(({ pathname }) => pathname), [unavailable, compat, '/v1/status']);
+    assert.equal(requests[0].search, '');
+    assert.equal(requests[1].search, '');
+    assert.equal(statuses.get(unavailable), 404);
+    assert.equal(statuses.get(compat), 200);
   } finally {
     await app.close();
   }
